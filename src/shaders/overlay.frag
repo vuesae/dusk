@@ -49,7 +49,7 @@ void main() {
 
     // ---- right hand: throttle wrist twist around the grip ----
     {
-        vec2 pR = vec2(0.760, 0.605);              // top-left uv of right grip / glove
+        vec2 pR = vec2(0.846, 0.782);              // top-left uv of right grip / glove
         vec2 dR = (src - pR) * vec2(ASP, 1.0);
         float r2 = dot(dR, dR);
         float fR = exp(-r2 / (0.185 * 0.185));
@@ -61,7 +61,7 @@ void main() {
     }
     // ---- left hand: clutch / brake lever pull ----
     {
-        vec2 pL = vec2(0.238, 0.610);
+        vec2 pL = vec2(0.152, 0.778);
         vec2 dL = (src - pL) * vec2(ASP, 1.0);
         float r2 = dot(dL, dL);
         float fL = exp(-r2 / (0.175 * 0.175));

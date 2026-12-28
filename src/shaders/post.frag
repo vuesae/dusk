@@ -1,7 +1,7 @@
 #version 330
-// Dusk - post processing: speed blur, focus falloff, chromatic aberration,
-// light glare / eye flash, lightning flash, rain streaks, crash glitch,
-// doodle conversion, grain + vignette.
+// Dusk - post processing: radial speed blur, wide-lens focus falloff,
+// chromatic aberration, overcast halation / glare, crash glitch,
+// phone-camera grade, doodle conversion, grain + vignette.
 out vec4 finalColor;
 in vec2 fragTexCoord;
 in vec4 fragColor;
@@ -33,6 +33,12 @@ float vnoise(vec2 p) {
 }
 float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 S(vec2 uv) { return texture(texture0, clamp(uv, vec2(0.001), vec2(0.999))).rgb; }
+// sample with lateral chromatic aberration baked in (R shifted out, B shifted in)
+vec3 SCA(vec2 u, vec2 cad) {
+    return vec3(texture(texture0, clamp(u + cad, vec2(0.001), vec2(0.999))).r,
+                texture(texture0, clamp(u, vec2(0.001), vec2(0.999))).g,
+                texture(texture0, clamp(u - cad, vec2(0.001), vec2(0.999))).b);
+}
 
 // ------------------------------------------------------------------ doodle
 vec3 doodlePass(vec2 uv, vec2 p) {
@@ -51,32 +57,39 @@ vec3 doodlePass(vec2 uv, vec2 p) {
     float ly2 = lum(S(duv - vec2(0.0, px.y * 1.7)));
     float gx = lx1 - lx2, gy = ly1 - ly2;
     float edge = sqrt(gx * gx + gy * gy);
-    // tone: dark -> 0, lit -> 1 (compress HDR)
-    float tone = pow(clamp(l0 * 2.35, 0.0, 1.0), 0.78);
+    // daytime tone: bright sky -> 1 (paper), road / fields / trees -> dark (hatch)
+    float tone = pow(clamp(l0 * 1.06, 0.0, 1.0), 1.30);
 
     // camera roll + horizon match the scene camera
     float roll = -uLean;
     float cr = cos(roll), sr = sin(roll);
     vec2 cv = vec2(cr * p.x + sr * p.y, -sr * p.x + cr * p.y);
-    float horizonY = 0.048 + 0.012 * sin(uTime * 1.1);
+    float horizonY = 0.034 + 0.010 * sin(uTime * 1.1);
     float sky = smoothstep(horizonY - 0.012, horizonY + 0.045, cv.y);
 
-    // sky decorations: star dots + fixed moon outline
-    vec2 sp = cv - vec2(0.0, horizonY);
-    vec2 srot = vec2(0.94 * sp.x - 0.34 * sp.y, 0.34 * sp.x + 0.94 * sp.y);
-    vec2 sg = srot * 52.0;
-    vec2 scell = floor(sg);
-    vec2 so = vec2(hash11(scell.x * 3.1 + scell.y), hash11(scell.y * 5.3 + scell.x)) - 0.5;
-    float srad = 0.055 + 0.075 * hash11(scell.x * 7.7 + scell.y * 2.3);
-    float sdot = step(0.86, hash12(scell)) * smoothstep(srad + 0.06, srad * 0.4, length(fract(sg) - 0.5 - so * 0.9));
-    // keep stars off the ground and away from cloud glow so the sky stays clean
-    sdot *= step(0.015, sp.y);
-    vec3 mdir = normalize(vec3(0.30, 0.30, 0.90));
-    vec2 mpos = vec2(mdir.x / mdir.z, mdir.y / mdir.z + 0.048);
-    float md = length(cv - mpos);
-    float moonRing = smoothstep(0.0065, 0.0015, abs(md - 0.036));
-    float moonHatch = smoothstep(0.034, 0.030, md) * step(0.42, fract((cv.x * 1.1 + cv.y) * 120.0)) * 0.55;
-    float skyInk = clamp(sdot * 0.85 + moonRing + moonHatch, 0.0, 1.0);
+    // sky decorations: scribbled daytime cloud outlines
+    float cloudInk = 0.0;
+    for (int ci = 0; ci < 4; ci++) {
+        float fc = float(ci);
+        float cx0 = -0.78 + fc * 0.40 + 0.07 * sin(fc * 2.3 + 0.7);
+        float cy = horizonY + 0.085 + 0.075 * fract(fc * 0.61 + 0.23) + 0.012 * sin(fc * 3.7 + uTime * 0.06);
+        float wd = 0.30 + 0.10 * hash11(fc * 3.1 + 1.0);
+        float tx = (cv.x - cx0) / wd;
+        float inX = smoothstep(0.0, 0.10, tx) * smoothstep(1.0, 0.90, tx);
+        float puff = 0.016 + 0.014 * abs(sin(tx * 9.0 + fc * 2.0)) + 0.006 * sin(tx * 21.0 + fc * 1.7);
+        float topLine = smoothstep(0.0030, 0.0009, abs(cv.y - (cy + puff)));
+        float baseLine = smoothstep(0.0030, 0.0009, abs(cv.y - cy)) * smoothstep(0.12, 0.45, tx) * smoothstep(0.88, 0.55, tx) * 0.55;
+        cloudInk = max(cloudInk, (topLine + baseLine) * inX);
+    }
+    // a couple of quick gull marks
+    for (int bi = 0; bi < 2; bi++) {
+        float fb = float(bi);
+        vec2 bp = vec2(0.18 - fb * 0.36, horizonY + 0.15 + fb * 0.05) + vec2(sin(uTime * 0.17 + fb) * 0.05, 0.0);
+        vec2 bq = cv - bp;
+        float wing = abs(bq.y - 0.010 * abs(sin(bq.x * 85.0))) ;
+        cloudInk = max(cloudInk, smoothstep(0.0028, 0.0008, wing) * smoothstep(0.022, 0.012, abs(bq.x)) * 0.8);
+    }
+    float skyInk = clamp(cloudInk, 0.0, 1.0);
 
     // horizon line
     float hline = smoothstep(0.0032, 0.0008, abs(cv.y - horizonY - 0.004 * sin(cv.x * 21.0 + 1.3)));
@@ -116,7 +129,6 @@ vec3 doodlePass(vec2 uv, vec2 p) {
     // keep sky free of hatch / edges
     inkAmt = mix(inkAmt, 0.0, smoothstep(0.35, 0.9, sky));
     inkAmt = max(inkAmt, skyInk * sky);
-    // sky glow areas (lit cloud) stay paper white; stars/moon remain
     // paper texture
     vec3 pcol = paper * (0.965 + 0.035 * vnoise(p * 210.0));
     pcol *= 1.0 - 0.04 * smoothstep(0.55, 1.15, length(p * vec2(0.8, 1.0)));
@@ -140,74 +152,90 @@ void main() {
     float speedK = smoothstep(8.0, 64.0, uSpeed);
     float zoomAmt = uZoom * speedK + uCrash * 1.1;
 
-    // ---------------- radial speed blur -----------------
-    vec3 col = vec3(0.0);
-    float wsum = 0.0;
-    const int ZS = 8;
-    vec2 dirC = uv - 0.5;
-    for (int i = 0; i < ZS; i++) {
-        float fi = float(i) / float(ZS - 1);
-        float k = 1.0 - fi * zoomAmt * 0.060;
-        vec2 su = 0.5 + dirC * k;
-        float w = (i == 0) ? 1.0 : (1.0 - fi * 0.62);
-        col += S(su) * w;
-        wsum += w;
-    }
-    col /= wsum;
+    // vanishing point of the road (slightly above centre)
+    vec2 vp = vec2(0.5, 0.515);
+    vec2 dirC = uv - vp;
+    float rv = length(dirC * vec2(aspect, 1.0));
+    float edgeW = smoothstep(0.10, 0.78, rv);
+    // chromatic aberration: stronger toward the lens edges
+    float ca = (0.0009 + uCrash * 0.0070 + uGlare * 0.0016 + 0.0006 * speedK) * (0.20 + r * r * 2.6);
+    vec2 cad = dirC * ca;
+    float zk = zoomAmt * (0.015 + 0.16 * edgeW * edgeW) + 0.006;
 
-    // ---------------- focus falloff: sharp centre, blurred edges ----------------
-    float edgeW = smoothstep(0.16, 0.90, length((uv - 0.5) * vec2(aspect, 1.0) * 1.22));
-    float focusAmt = clamp((uFocus + 0.22) * edgeW, 0.0, 1.0);
+    // ---------------- focus falloff: sharp centre, blurred wide edges ----------
+    vec3 colF = SCA(uv, cad);
+    float fedge = smoothstep(0.14, 0.72, length((uv - 0.5) * vec2(aspect, 1.0) * 1.32));
+    float focusAmt = clamp((uFocus + 0.26) * fedge, 0.0, 1.0);
     if (focusAmt > 0.01) {
-        float rad = 0.014 * focusAmt * (0.75 + 0.55 * speedK);
+        float rad = 0.015 * focusAmt * (0.72 + 0.58 * speedK);
         vec3 b = vec3(0.0);
         for (int i = 0; i < 12; i++) {
-            float a = float(i) * 0.5235988;
-            float rr = rad * (0.62 + 0.38 * hash11(float(i) + 3.0));
-            b += S(uv + vec2(cos(a) / aspect, sin(a)) * rr);
+            float fi = float(i);
+            float a = fi * 2.399963;
+            float rr = rad * sqrt((fi + 0.5) / 12.0);
+            b += SCA(uv + vec2(cos(a) / aspect, sin(a)) * rr, cad);
         }
         b /= 12.0;
         // extra far ring for stronger bokeh feel
         vec3 b2 = vec3(0.0);
-        for (int i = 0; i < 8; i++) {
-            float a = float(i) * 0.7853982 + 0.3;
-            b2 += S(uv + vec2(cos(a) / aspect, sin(a)) * rad * 1.9);
+        for (int i = 0; i < 6; i++) {
+            float fi = float(i);
+            float a = fi * 1.0471976 + 0.3;
+            b2 += SCA(uv + vec2(cos(a) / aspect, sin(a)) * rad * 1.9, cad);
         }
-        b2 /= 8.0;
-        b = mix(b, b2, 0.35);
-        col = mix(col, b, clamp(focusAmt * 0.88, 0.0, 0.94));
+        b2 /= 6.0;
+        b = mix(b, b2, 0.38);
+        colF = mix(colF, b, clamp(focusAmt * 0.90, 0.0, 0.95));
     }
 
-    // ---------------- chromatic aberration -----------------
-    float ca = (0.0011 + uCrash * 0.0075 + uGlare * 0.0022) * (0.25 + r * r * 7.0);
-    vec2 cad = dirC;
-    float crR = S(uv + cad * ca).r;
-    float cbB = S(uv - cad * ca).b;
-    col = vec3(mix(col.r, crR, 0.85), col.g, mix(col.b, cbB, 0.85));
+    // ---------------- radial speed blur around the vanishing point ----------
+    vec3 col = vec3(0.0);
+    float wsum = 0.0;
+    const int ZS = 10;
+    for (int i = 0; i < ZS; i++) {
+        float fi = float(i) / float(ZS - 1);
+        float k = 1.0 - fi * zk;
+        vec2 su = vp + dirC * k;
+        float w = (i == 0) ? 1.0 : (1.0 - fi * 0.55);
+        col += SCA(su, cad) * w;
+        wsum += w;
+    }
+    col /= wsum;
+    col = mix(col, colF, 0.55);   // combine radial smear + edge focus falloff
 
-    // ---------------- light glare / eye flash bloom -----------------
-    float bloomK = 0.26 + 1.15 * uGlare + 1.7 * uFlash;
+    // ---------------- overcast halation / light bloom -----------------------
+    float bloomK = 0.50 + 1.15 * uGlare + 1.7 * uFlash;
     vec3 bp = vec3(0.0);
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < 16; i++) {
         float fi = float(i);
         float a = fi * 2.399963;
-        float rr = sqrt((fi + 0.5) / 18.0) * (0.070 + 0.050 * uGlare);
+        float rr = sqrt((fi + 0.5) / 16.0) * (0.085 + 0.050 * uGlare);
         vec3 c2 = S(uv + vec2(cos(a) / aspect, sin(a)) * rr);
-        c2 = max(c2 - 1.15, 0.0) * 0.42;
-        bp += c2 / (1.0 + fi * 0.06);
+        c2 = max(c2 - 0.60, 0.0) * 0.52;
+        bp += c2 / (1.0 + fi * 0.05);
     }
-    bp /= 18.0;
-    // anamorphic horizontal streak
+    bp /= 16.0;
+    // wide soft halation halo around the blown-out sky and tail lights
+    vec3 halo = vec3(0.0);
+    for (int i = 0; i < 12; i++) {
+        float fi = float(i);
+        float a = fi * 1.813799 + 0.7;
+        float rr = 0.17 + 0.05 * hash11(fi + 7.0);
+        vec3 c3 = S(uv + vec2(cos(a) / aspect, sin(a)) * rr);
+        halo += max(c3 - 0.72, 0.0) * 0.24;
+    }
+    halo /= 12.0;
+    // anamorphic horizontal streak on very bright sources
     vec3 st = vec3(0.0);
     for (int i = 1; i <= 10; i++) {
         float fi = float(i);
-        float o = fi * 0.011 * (0.7 + uGlare);
-        st += (max(S(uv + vec2(o / aspect, 0.0)) - 3.0, 0.0) + max(S(uv - vec2(o / aspect, 0.0)) - 3.0, 0.0)) * 0.04 / (1.0 + fi * 0.45);
+        float o = fi * 0.010 * (0.7 + uGlare);
+        st += (max(S(uv + vec2(o / aspect, 0.0)) - 2.2, 0.0) + max(S(uv - vec2(o / aspect, 0.0)) - 2.2, 0.0)) * 0.04 / (1.0 + fi * 0.45);
     }
     st /= 10.0;
-    col += (bp * 1.0 + st * vec3(0.55, 0.68, 1.0) * 0.6 * clamp(uGlare, 0.0, 1.0)) * bloomK;
+    col += (bp * 1.0 + halo * 0.55 + st * vec3(0.75, 0.82, 1.0) * 0.5 * clamp(uGlare, 0.0, 1.0)) * bloomK;
     // eye flash veil: washes contrast, adds a pale halo
-    col = mix(col, col * 1.15 + vec3(0.30, 0.34, 0.42) * (0.35 + 0.65 * bp.r + 0.4 * st.b), clamp(uGlare * 0.42, 0.0, 0.6));
+    col = mix(col, col * 1.10 + vec3(0.32, 0.35, 0.40) * (0.35 + 0.65 * bp.r + 0.4 * st.b), clamp(uGlare * 0.30, 0.0, 0.55));
 
     // ---------------- lightning flash (whole frame) -----------------
     float fl = uFlash;
@@ -254,6 +282,12 @@ void main() {
         col = mix(col, vec3(lum(col)) * vec3(1.25, 0.95, 0.92), uCrash * 0.45);
     }
 
+    // ---------------- soft low-contrast phone-camera grade ------------------
+    col = mix(col, vec3(lum(col)), 0.14);                       // gently desaturated
+    col *= vec3(0.985, 0.995, 1.015);                           // slight cool cast
+    col = col * 0.92 + vec3(0.050, 0.052, 0.055);               // lifted blacks, softer contrast
+    col = mix(col, col * vec3(1.02, 1.01, 0.98), smoothstep(0.55, 1.0, lum(col))); // warm blown highlights
+
     // ---------------- doodle ----------------
     if (uDoodle > 0.002) {
         vec3 dcol = doodlePass(uv, p);
@@ -264,11 +298,11 @@ void main() {
     col *= uExposure;
 
     // grain
-    float grainK = 0.030 + 0.018 * speedK + 0.05 * uFlash + 0.035 * uDoodle;
+    float grainK = 0.036 + 0.020 * speedK + 0.05 * uFlash + 0.035 * uDoodle;
     col += (hash12(fc + fract(uTime) * vec2(431.7, 297.1)) - 0.5) * grainK * (0.35 + 0.65 * clamp(1.0 - lum(col), 0.15, 1.0));
 
     // vignette
-    float vig = 1.0 - (0.22 + 0.30 * uFocus + 0.05 * speedK) * smoothstep(0.42, 1.18, length(p * vec2(0.84, 1.0)));
+    float vig = 1.0 - (0.20 + 0.26 * uFocus + 0.06 * speedK) * smoothstep(0.40, 1.16, length(p * vec2(0.84, 1.0)));
     col *= max(vig, 0.0);
 
     // fade / blackout

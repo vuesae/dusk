@@ -1,4 +1,4 @@
-// Dusk - a night motorcycle ride.
+// Dusk - a daytime overcast motorcycle ride.
 // C99 + raylib + GLSL 330. Everything is procedural except the cockpit overlay.
 //
 // Controls:  W / Up = throttle,  S / Down = brake,  A D / Left Right = steer,
@@ -66,15 +66,12 @@ static float g_time = 0.0f;
 static int g_state = 0;            // 0 logo, 1 playing
 static float g_logoTime = 0.0f;
 static float g_fadeIn = 0.0f;      // gameplay fade in after the logo
-static float g_stormT = -100.0f;
-static float g_stormNext = 4.0f;
 static float g_exposure = 1.0f;
 static float g_glare = 0.0f;
-static float g_rain = 0.82f;
+static float g_rain = 0.0f;
 static float g_doodle = 0.0f;      // current mix
 static float g_doodleTarget = 0.0f;
 static float g_btnPress = 0.0f;
-static float g_thunderAt = -1.0f;
 static float g_flashNow = 0.0f;
 static int g_capture = 0;
 static float g_btnHover = 0.0f;
@@ -294,16 +291,6 @@ static void respawnAfterCrash(void) {
     }
 }
 
-static float stormFlash(float t) {
-    float dt = t - g_stormT;
-    if (dt < 0.0f || dt > 2.5f) return 0.0f;
-    float f = expf(-dt * 15.0f);
-    if (dt > 0.12f) f += 0.85f * expf(-(dt - 0.12f) * 9.0f);
-    if (dt > 0.31f) f += 0.50f * expf(-(dt - 0.31f) * 6.0f);
-    f *= 0.82f + 0.18f * sinf(dt * 110.0f + 1.7f);
-    return clampf(f, 0.0f, 1.0f);
-}
-
 static void updateGameplay(float dt) {
     Bike *b = &g_bike;
     float crashT = g_crash.active ? g_crash.t : -1.0f;
@@ -411,26 +398,9 @@ static void updateGameplay(float dt) {
     }
     g_crash.shake = expf_approx_toward(g_crash.shake, 0.0f, 4.5f, dt);
 
-    // ---------- storm ----------
-    if (g_time > g_stormNext) {
-        g_stormT = g_time;
-        g_stormNext = g_time + frange(4.5f, 10.5f);
-        g_thunderAt = g_time + frange(0.25f, 0.85f);
-    }
-    float fl = stormFlash(g_time);
-    if (g_capture) fl = 0.0f;
-    if (fl > 0.02f) g_exposure -= fl * dt * 5.2f;                       // eyes stop down
-    g_exposure += (1.0f - g_exposure) * (1.0f - expf(-1.15f * dt));      // slow recovery
-    g_exposure = clampf(g_exposure, 0.24f, 1.0f);
-
-    // ---------- thunder sound (delayed) ----------
-    if (audioOn && g_thunderAt > 0.0f && g_time > g_thunderAt) {
-        SetSoundPitch(sThunder, frange(0.85f, 1.15f));
-        SetSoundVolume(sThunder, frange(0.55f, 0.95f));
-        PlaySound(sThunder);
-        g_thunderAt = -1.0f;
-    }
-    g_flashNow = fl;
+    // ---------- exposure (overcast day: steady) ----------
+    g_exposure = 1.0f;
+    g_flashNow = 0.0f;
 
     // ---------- eye flash when staring into lights ----------
     float glareT = 0.0f;
@@ -438,10 +408,10 @@ static void updateGameplay(float dt) {
     for (int i = 0; i < NCARS; i++) {
         Car *c = &g_cars[i];
         if (c->dir > 0.5f) {
-            // leading car tail lights are dim; only count them when very close
-            if (c->d > 2.0f && c->d < 30.0f) {
+            // leading car tail lights glow softly in daylight
+            if (c->d > 2.0f && c->d < 34.0f) {
                 float ax = (c->lane - b->px) / c->d - yaw;
-                glareT += 0.20f * expf(-powf((ax - 0.0f) / 0.10f, 2.0f)) * (1.0f - c->d / 32.0f);
+                glareT += 0.26f * expf(-powf((ax - 0.0f) / 0.10f, 2.0f)) * (1.0f - c->d / 36.0f);
             }
             continue;
         }
@@ -449,27 +419,13 @@ static void updateGameplay(float dt) {
         for (int s2 = -1; s2 <= 1; s2 += 2) {
             float lx = c->lane + (float)s2 * 0.60f - b->px;
             float ax = lx / c->d - yaw;
-            float ay = (0.66f - 1.20f) / c->d + 0.048f;
+            float ay = (0.66f - 1.20f) / c->d + 0.028f;
             float q = (ax * ax) / (0.085f * 0.085f) + (ay * ay) / (0.10f * 0.10f);
-            glareT += expf(-q) * (1.0f - c->d / 125.0f);
+            glareT += 0.32f * expf(-q) * (1.0f - c->d / 125.0f);
         }
     }
-    // street lamp luminaires (same layout as the scene shader)
-    for (int side = 0; side < 2; side++) {
-        float sgn = side == 0 ? 1.0f : -1.0f;
-        float phase = side == 0 ? 0.0f : LAMP_SPACING * 0.5f;
-        float base = floorf((b->s + phase) / LAMP_SPACING) * LAMP_SPACING;
-        for (int k = 0; k < 3; k++) {
-            float dl = base + (float)k * LAMP_SPACING - b->s;
-            if (dl < 3.0f || dl > 70.0f) continue;
-            float ax = (sgn * LAMP_ARM - b->px) / dl - yaw;
-            float ay = 8.3f / dl + 0.048f;
-            float q = (ax * ax) / (0.10f * 0.10f) + (ay * ay) / (0.16f * 0.16f);
-            glareT += 0.85f * expf(-q) * (1.0f - dl / 80.0f);
-        }
-    }
-    glareT = clampf(glareT, 0.0f, 1.6f);
-    float gr = (glareT > g_glare) ? 14.0f : 2.6f;
+    glareT = clampf(glareT, 0.0f, 1.2f);
+    float gr = (glareT > g_glare) ? 10.0f : 2.6f;
     g_glare = expf_approx_toward(g_glare, glareT, gr, dt);
 
     // ---------- doodle toggle animation ----------
@@ -480,16 +436,14 @@ static void updateGameplay(float dt) {
     // ---------- audio levels ----------
     if (audioOn) {
         if (!IsSoundPlaying(sEngine)) PlaySound(sEngine);      // manual looping (raylib 5.x)
-        if (!IsSoundPlaying(sRain)) PlaySound(sRain);
         if (!IsSoundPlaying(sWind)) PlaySound(sWind);
         float spd = clampf(b->speed / 66.0f, 0.0f, 1.0f);
         SetSoundPitch(sWind, 0.78f + 0.42f * spd);
-        SetSoundVolume(sWind, 0.05f + 0.42f * spd * spd + 0.10f * spd * g_rain);
+        SetSoundVolume(sWind, 0.05f + 0.42f * spd * spd);
         float rpm = 0.55f + (b->speed / 66.0f) * 2.05f + b->throttle * 0.12f;
         if (g_crash.active) rpm = 0.42f;
         SetSoundPitch(sEngine, clampf(rpm, 0.4f, 3.1f));
         SetSoundVolume(sEngine, 0.20f + 0.30f * b->throttle + 0.10f * clampf(b->speed / 60.0f, 0.0f, 1.0f));
-        SetSoundVolume(sRain, 0.34f * g_rain + 0.28f * clampf(b->speed / 60.0f, 0.0f, 1.0f) * g_rain);
     }
     (void)crashT;
 }
@@ -756,20 +710,20 @@ int main(int argc, char **argv) {
     if (capDir != NULL) {
         g_state = 1; g_fadeIn = 1.0f; g_time = 0.0f;
         resetWorld();
-        g_bike.s = 247.0f; g_bike.px = 0.62f; g_bike.speed = 46.0f; g_bike.throttle = 0.86f; g_bike.brake = 0.0f;
-        g_bike.steer = -0.30f; g_bike.lean = 0.125f; g_bike.wobble = 0.04f;
+        g_bike.s = 280.0f; g_bike.px = 2.0f; g_bike.speed = 46.0f; g_bike.throttle = 0.86f; g_bike.brake = 0.0f;
+        g_bike.steer = 0.04f; g_bike.lean = 0.015f; g_bike.wobble = 0.03f;
         float cars[NCARS][4] = {
-            { -1.6f, 17.0f, 0, 0 }, { -3.95f, 38.0f, 0, 0 }, { -1.6f, 63.0f, 0, 0 }, { -3.95f, 96.0f, 0, 0 },
-            { 3.95f, 24.0f, 1, 0 }, { 3.95f, 52.0f, 1, 0 }, { 1.6f, 44.0f, 1, 0 }, { 3.95f, 112.0f, 1, 0 },
-            { -1.6f, 148.0f, 0, 0 }, { 1.6f, 176.0f, 1, 0 }, { -3.95f, 208.0f, 0, 0 }, { -1.6f, 236.0f, 0, 0 },
-            { 3.95f, 250.0f, 1, 0 }, { -3.95f, 120.0f, 0, 0 }, { 1.6f, 92.0f, 1, 0 }, { -1.6f, 255.0f, 0, 0 },
+            { 1.6f, 14.0f, 1, 0.70f }, { 1.6f, 38.0f, 1, 0.24f }, { 3.95f, 112.0f, 1, 0.45f }, { 1.6f, 175.0f, 1, 0.82f },
+            { -1.6f, 95.0f, 0, 0.33f }, { -3.95f, 145.0f, 0, 0.55f }, { -1.6f, 200.0f, 0, 0.20f }, { -3.95f, 230.0f, 0, 0.70f },
+            { 3.95f, 205.0f, 1, 0.90f }, { 1.6f, 235.0f, 1, 0.60f }, { -1.6f, 240.0f, 0, 0.50f }, { 3.95f, 242.0f, 1, 0.10f },
+            { -3.95f, 245.0f, 0, 0.40f }, { 1.6f, 248.0f, 1, 0.75f }, { -1.6f, 250.0f, 0, 0.30f }, { 3.95f, 252.0f, 1, 0.65f },
         };
         for (int i = 0; i < NCARS; i++) {
             g_cars[i].lane = cars[i][0]; g_cars[i].d = cars[i][1]; g_cars[i].dir = cars[i][2];
-            g_cars[i].speed = 24.0f; g_cars[i].seed = 0.31f + 0.07f * i;
+            g_cars[i].speed = 24.0f; g_cars[i].seed = cars[i][3];
         }
         sortCarsFarToNear();
-        g_stormNext = 1e9f; g_exposure = 1.0f; g_glare = 0.10f; g_rain = 0.85f;
+        g_exposure = 1.0f; g_glare = 0.08f; g_rain = 0.0f;
         g_doodleTarget = 0.0f; g_doodle = 0.0f; g_time = 0.0f;
 
         float t = 0.0f; float shot1 = 1.0f, shot2 = 2.2f; int done1 = 0;
@@ -820,7 +774,6 @@ int main(int argc, char **argv) {
     SetTargetFPS(60);
     resetWorld();
     g_state = 0; g_logoTime = 0.0f; g_fadeIn = 0.0f;
-    g_stormNext = LOGO_END + 3.5f;
 
     bool paused = false;
     while (!WindowShouldClose()) {
@@ -835,7 +788,7 @@ int main(int argc, char **argv) {
         if (g_state == 0) {
             g_logoTime += dt;
             if (g_logoTime >= LOGO_END) {
-                g_state = 1; g_fadeIn = 0.0f; g_time = 0.0f; g_stormNext = 3.2f;
+                g_state = 1; g_fadeIn = 0.0f; g_time = 0.0f;
                 resetWorld();
             }
         } else {

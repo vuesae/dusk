@@ -1,8 +1,8 @@
 dusk
 ====
 
-first-person motorcycle ride at night, in the rain. C + raylib, one window,
-no menus.
+first-person motorcycle ride down a wide highway under a flat overcast sky.
+C + raylib, one window, no menus.
 
 run
 ---
@@ -14,26 +14,28 @@ bump version.txt in the repo to make everyone download the new files.
 controls
 --------
   W / Up ........ throttle
-  S / Down ...... brake
+  S / Down / Space ... brake
   A D / Left Right ... steer
-  Space ......... lean forward
   F11 ........... toggle fullscreen
   ESC ........... quit
 
-  round button top-right ... flips the night ride into the ink doodle
+  round button top-right ... flips the ride into the ink doodle
                               (and the bike + renderer with it)
 
 what you see
 ------------
   - intro logo: heart, beat, swirl into a dot (12 fps), one-frame rgb tear
-  - full moon fixed in the sky, stars, clouds, rain
-  - wet road, puddle ripples, reflections, lamp glare
-  - far lights bloom into bokeh, centre stays sharp, edges fall off
-  - oncoming headlights flash the eye, thunder answers lightning
+  - blown-out white overcast sky, pale fields, low tree line, guardrails
+  - wide action-cam lens: barrel FOV, radial speed blur around the
+    vanishing point, sharp centre and blurred edges, edge chromatic
+    aberration, halation bloom around the sky and tail lights
+  - dry grey asphalt with dashed lane lines and solid white edge lines
+  - silver traffic ahead with glowing red tail lights, oncoming lights
+  - soft low-contrast phone-camera grade, lifted blacks, slight cool cast
   - crash: black flicker, hard cut, slow fade back in
-  - sound: engine note tied to revs, rain bed, wind / road rush that
-    rises with speed, delayed thunder, car pass-by whoosh, crash
-    crunch, exhaust pop when you chop the throttle
+  - sound: engine note tied to revs, wind / road rush that rises with
+    speed, car pass-by whoosh, crash crunch, exhaust pop when you chop
+    the throttle
   - the whole render has a second life as pen-on-paper sketch
 
 layout
