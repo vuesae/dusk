@@ -1,8 +1,9 @@
 dusk
 ====
 
-first-person motorcycle ride down a wide highway under a flat overcast sky.
-C + raylib, one window, no menus.
+first-person motorcycle ride down a wide highway through a full 24-hour
+day / night cycle, with a Genshin-style settings drawer in the corner.
+C + raylib, one window.
 
 run
 ---
@@ -21,21 +22,40 @@ controls
 
   round button top-right ... flips the ride into the ink doodle
                               (and the bike + renderer with it)
+  SETTINGS tab bottom-left .. opens the settings panel
+
+settings panel
+--------------
+  opens from the bottom-left tab with a slide/fade, pauses the ride
+  Graphics tab:
+    - graphics quality: Low / Medium / High (draw distance, tree count,
+      blur / bloom / focus tap counts, lens droplet layers)
+    - motion blur slider 0..150% (whole-screen camera blur + tree smear)
+  World tab:
+    - time of day: 24-hour slider (00:00 .. 23:45, 15 min steps) blending
+      night -> dawn -> day -> dusk palettes, stars, moon, sun glow, lamps
+    - weather: Clear / Rain (falling rain, water beads and rivulets
+      running down the lens, wet road with puddles, ripples, reflections)
 
 what you see
 ------------
   - intro logo: heart, beat, swirl into a dot (12 fps), one-frame rgb tear
-  - blown-out white overcast sky, pale fields, low tree line, guardrails
-  - wide action-cam lens: barrel FOV, radial speed blur around the
-    vanishing point, sharp centre and blurred edges, edge chromatic
-    aberration, halation bloom around the sky and tail lights
+  - overcast day matches the classic look; night has stars, moon, glowing
+    street lamps and tail lights; dawn / dusk get a low warm sun glow
+  - whole-screen motion blur: radial zoom blur + directional smearing
+    around the vanishing point, stronger with speed, scaled by the slider
+  - trees sway in the wind and receive extra radial motion blur taps
+  - wide action-cam lens: barrel FOV, sharp centre and blurred edges,
+    edge chromatic aberration, halation bloom around the sky and lights
   - dry grey asphalt with dashed lane lines and solid white edge lines
+  - in rain: running rivulets with refraction / glints, condensation
+    beads, wet asphalt film, puddles with ripples and sky reflections
   - silver traffic ahead with glowing red tail lights, oncoming lights
   - soft low-contrast phone-camera grade, lifted blacks, slight cool cast
   - crash: black flicker, hard cut, slow fade back in
   - sound: engine note tied to revs, wind / road rush that rises with
-    speed, car pass-by whoosh, crash crunch, exhaust pop when you chop
-    the throttle
+    speed, rain loop when it rains, car pass-by whoosh, crash crunch,
+    exhaust pop when you chop the throttle
   - the whole render has a second life as pen-on-paper sketch
 
 layout

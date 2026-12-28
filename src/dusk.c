@@ -1,14 +1,17 @@
-// Dusk - a daytime overcast motorcycle ride.
+// Dusk - a procedural motorcycle ride with 24-hour time of day.
 // C99 + raylib + GLSL 330. Everything is procedural except the cockpit overlay.
 //
 // Controls:  W / Up = throttle,  S / Down = brake,  A D / Left Right = steer,
 //            click the round terminal button (top right) = toggle doodle world,
+//            bottom-left settings tab = graphics quality, motion blur,
+//            time of day (24h slider), weather,
 //            F11 = windowed/fullscreen,  ESC = quit.
 //
 // Build flags: see build scripts (gcc src/dusk.c ... -lraylib -lm ...).
 // Runtime flags: --windowed, --capture <dir>, --capture-logo <dir>.
 
 #include "raylib.h"
+void rlDrawRenderBatchActive(void); // rlgl: flush pending draw batch before screen capture
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,8 +54,8 @@ typedef struct {
 } Crash;
 
 // ------------------------------------------------------------- shader wiring
-typedef struct { int res, time, s, px, speed, lean, steer, throttle, brake, rain, flash, exposure, crash, doodle, wobble, cars; } SceneU;
-typedef struct { int res, shake, time, speed, lean, flash, exposure, fade, crash, black, doodle, focus, zoom, glare, rain; } PostU;
+typedef struct { int res, time, s, px, speed, lean, steer, throttle, brake, rain, flash, exposure, crash, doodle, wobble, cars, hour, quality, motion, wind; } SceneU;
+typedef struct { int res, shake, time, speed, lean, flash, exposure, fade, crash, black, doodle, focus, zoom, glare, rain, hour, quality, motion; } PostU;
 typedef struct { int res, shake, time, speed, lean, steer, throttle, brake, wobble, doodle, flash, exposure, fade, black, crash; } OverlayU;
 
 static void sf(Shader sh, int loc, float v) { SetShaderValue(sh, loc, &v, SHADER_UNIFORM_FLOAT); }
@@ -69,12 +72,22 @@ static float g_fadeIn = 0.0f;      // gameplay fade in after the logo
 static float g_exposure = 1.0f;
 static float g_glare = 0.0f;
 static float g_rain = 0.0f;
+static float g_rainTarget = 0.0f;  // 0 clear, 1 rain (settings weather)
+static float g_hour = 13.0f;       // 0..24 time of day
+static int g_quality = 2;          // 0 low, 1 medium, 2 high
+static float g_motion = 1.0f;      // whole-screen motion blur scale 0..1.5
+static float g_wind = 0.65f;       // tree wind strength
 static float g_doodle = 0.0f;      // current mix
 static float g_doodleTarget = 0.0f;
 static float g_btnPress = 0.0f;
 static float g_flashNow = 0.0f;
 static int g_capture = 0;
+static int g_captureUI = 0;
 static float g_btnHover = 0.0f;
+static int g_settingsOpen = 0;
+static float g_settingsAnim = 0.0f;
+static int g_settingsTab = 0;      // 0 graphics, 1 world
+static int g_settingsDrag = -1;    // 0 motion slider, 1 hour slider
 
 // --------------------------------------------------------------- audio synth
 static Sound sEngine, sRain, sThunder, sCrashSnd, sWind, sWhoosh, sPop;
@@ -433,22 +446,34 @@ static void updateGameplay(float dt) {
     if (fabsf(g_doodle - g_doodleTarget) < 0.002f) g_doodle = g_doodleTarget;
     g_btnPress = expf_approx_toward(g_btnPress, 0.0f, 10.0f, dt);
 
+    // ---------- weather (rain ramps smoothly) ----------
+    g_rain = expf_approx_toward(g_rain, g_rainTarget, 1.1f, dt);
+    if (fabsf(g_rain - g_rainTarget) < 0.002f) g_rain = g_rainTarget;
+
     // ---------- audio levels ----------
     if (audioOn) {
+        float atten = 1.0f - 0.55f * g_settingsAnim;
         if (!IsSoundPlaying(sEngine)) PlaySound(sEngine);      // manual looping (raylib 5.x)
         if (!IsSoundPlaying(sWind)) PlaySound(sWind);
         float spd = clampf(b->speed / 66.0f, 0.0f, 1.0f);
         SetSoundPitch(sWind, 0.78f + 0.42f * spd);
-        SetSoundVolume(sWind, 0.05f + 0.42f * spd * spd);
+        SetSoundVolume(sWind, (0.05f + 0.42f * spd * spd) * atten);
         float rpm = 0.55f + (b->speed / 66.0f) * 2.05f + b->throttle * 0.12f;
         if (g_crash.active) rpm = 0.42f;
         SetSoundPitch(sEngine, clampf(rpm, 0.4f, 3.1f));
-        SetSoundVolume(sEngine, 0.20f + 0.30f * b->throttle + 0.10f * clampf(b->speed / 60.0f, 0.0f, 1.0f));
+        SetSoundVolume(sEngine, (0.20f + 0.30f * b->throttle + 0.10f * clampf(b->speed / 60.0f, 0.0f, 1.0f)) * atten);
+        if (g_rain > 0.03f && !g_capture) {
+            if (!IsSoundPlaying(sRain)) PlaySound(sRain);
+            SetSoundVolume(sRain, 0.24f * g_rain * atten);
+        } else if (IsSoundPlaying(sRain) && g_rain <= 0.03f) {
+            StopSound(sRain);
+        }
     }
     (void)crashT;
 }
 
 static void saveShot(const char *path) {
+    rlDrawRenderBatchActive(); // flush pending screen-space draws (UI) before reading the framebuffer
     Image im = LoadImageFromScreen();
     bool ok = ExportImage(im, path);
     UnloadImage(im);
@@ -487,6 +512,10 @@ static void renderScene(Shader shScene, SceneU *su, RenderTexture2D rt, float W,
     sf(shScene, su->crash, crashAmt);
     sf(shScene, su->doodle, g_doodle);
     sf(shScene, su->wobble, b->wobble);
+    sf(shScene, su->hour, g_hour);
+    sf(shScene, su->quality, (float)g_quality);
+    sf(shScene, su->motion, g_motion);
+    sf(shScene, su->wind, g_wind);
     SetShaderValueV(shScene, su->cars, cars, SHADER_UNIFORM_VEC4, NCARS);
 
     BeginTextureMode(rt);
@@ -495,6 +524,225 @@ static void renderScene(Shader shScene, SceneU *su, RenderTexture2D rt, float W,
     DrawRectangle(0, 0, (int)W, (int)H, WHITE);
     EndShaderMode();
     EndTextureMode();
+}
+
+// ------------------------------------------------------------------ settings UI
+#define UIPI 3.14159265f
+typedef struct { float s, pw, ph, px, py, railW, cx, cy, cw, rowH, firstRow; } UILayout;
+
+static UILayout uiLayout(float W, float H) {
+    UILayout L;
+    L.s = H / 1080.0f;
+    L.pw = 0.80f * W; if (L.pw > 1560.0f * L.s) L.pw = 1560.0f * L.s;
+    L.ph = 0.82f * H; if (L.ph > 900.0f * L.s) L.ph = 900.0f * L.s;
+    L.px = (W - L.pw) * 0.5f + (1.0f - g_settingsAnim) * 0.06f * W;
+    L.py = (H - L.ph) * 0.5f;
+    L.railW = L.pw * 0.26f;
+    L.cx = L.px + L.railW + 72.0f * L.s;
+    L.cy = L.py + 92.0f * L.s;
+    L.cw = L.pw - L.railW - 144.0f * L.s;
+    L.rowH = 118.0f * L.s;
+    L.firstRow = L.py + 210.0f * L.s;
+    return L;
+}
+static float uiRowY(UILayout L, int row) { return L.firstRow + row * L.rowH; }
+static float uiCtrlW(UILayout L) { return L.cw * 0.54f; }
+static float uiCtrlX(UILayout L) { return L.px + L.pw - 72.0f * L.s - uiCtrlW(L); }
+static Rectangle uiPillRect(UILayout L, int row, int idx, int n) {
+    float w = uiCtrlW(L) / (float)n;
+    return (Rectangle){ uiCtrlX(L) + idx * w, uiRowY(L, row) - 8.0f * L.s, w - 8.0f * L.s, 46.0f * L.s };
+}
+static float uiSliderX0(UILayout L) { return uiCtrlX(L) + 6.0f * L.s; }
+static float uiSliderW(UILayout L) { return uiCtrlW(L) - 104.0f * L.s; }
+static Rectangle uiSliderHit(UILayout L, int row) {
+    float y = uiRowY(L, row) + 22.0f * L.s;
+    return (Rectangle){ uiSliderX0(L) - 16.0f * L.s, y - 26.0f * L.s, uiSliderW(L) + 32.0f * L.s, 52.0f * L.s };
+}
+static Rectangle uiTabRect(UILayout L, int i) {
+    return (Rectangle){ L.px + 24.0f * L.s, L.py + 132.0f * L.s + i * 78.0f * L.s, L.railW - 48.0f * L.s, 62.0f * L.s };
+}
+static Rectangle uiCloseRect(UILayout L) {
+    return (Rectangle){ L.px + L.pw - 80.0f * L.s, L.py + 30.0f * L.s, 48.0f * L.s, 48.0f * L.s };
+}
+static Rectangle uiBottomTabRect(float W, float H) {
+    float s = H / 1080.0f;
+    return (Rectangle){ 26.0f * s, H - 76.0f * s, 186.0f * s, 50.0f * s };
+}
+
+static void updateSettings(float W, float H, float dt) {
+    g_settingsAnim = expf_approx_toward(g_settingsAnim, g_settingsOpen ? 1.0f : 0.0f, 11.0f, dt);
+    float tgt = g_settingsOpen ? 1.0f : 0.0f;
+    if (fabsf(g_settingsAnim - tgt) < 0.002f) g_settingsAnim = tgt;
+    Vector2 m = GetMousePosition();
+    int press = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    if (press && CheckCollisionPointRec(m, uiBottomTabRect(W, H))) {
+        g_settingsOpen = !g_settingsOpen;
+        if (g_settingsOpen) g_settingsTab = 0;
+        g_settingsDrag = -1;
+        return;
+    }
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) g_settingsDrag = -1;
+    if (g_settingsAnim < 0.55f) return;
+    UILayout L = uiLayout(W, H);
+    if (press) {
+        if (CheckCollisionPointRec(m, uiCloseRect(L))) { g_settingsOpen = 0; g_settingsDrag = -1; return; }
+        if (!CheckCollisionPointRec(m, (Rectangle){ L.px, L.py, L.pw, L.ph })) { g_settingsOpen = 0; g_settingsDrag = -1; return; }
+        for (int i = 0; i < 2; i++) if (CheckCollisionPointRec(m, uiTabRect(L, i))) g_settingsTab = i;
+        if (g_settingsTab == 0) {
+            for (int i = 0; i < 3; i++) if (CheckCollisionPointRec(m, uiPillRect(L, 0, i, 3))) g_quality = i;
+            if (CheckCollisionPointRec(m, uiSliderHit(L, 1))) g_settingsDrag = 0;
+        } else {
+            if (CheckCollisionPointRec(m, uiSliderHit(L, 0))) g_settingsDrag = 1;
+            for (int i = 0; i < 2; i++) if (CheckCollisionPointRec(m, uiPillRect(L, 1, i, 2))) g_rainTarget = (float)i;
+        }
+    }
+    if (g_settingsDrag == 0) {
+        float v = clampf((m.x - uiSliderX0(L)) / uiSliderW(L), 0.0f, 1.0f);
+        g_motion = v * 1.5f;
+    } else if (g_settingsDrag == 1) {
+        float v = clampf((m.x - uiSliderX0(L)) / uiSliderW(L), 0.0f, 1.0f);
+        g_hour = floorf(v * 96.0f + 0.5f) * 0.25f;
+        if (g_hour > 23.75f) g_hour = 23.75f;
+    }
+}
+
+static void uiGearIcon(Vector2 c, float r, Color col) {
+    DrawRing(c, r * 0.40f, r * 0.66f, 0.0f, 360.0f, 24, col);
+    for (int i = 0; i < 8; i++) {
+        float a = i * (UIPI * 0.25f) + 0.2f;
+        float dx = cosf(a), dy = sinf(a);
+        DrawLineEx((Vector2){ c.x + dx * r * 0.60f, c.y + dy * r * 0.60f },
+                   (Vector2){ c.x + dx * r * 1.02f, c.y + dy * r * 1.02f }, r * 0.34f, col);
+    }
+}
+
+static void uiPill(UILayout L, Rectangle r, const char *txt, int sel, float a) {
+    Font f = GetFontDefault();
+    int hov = CheckCollisionPointRec(GetMousePosition(), r);
+    if (sel) DrawRectangleRounded(r, 0.46f, 12, (Color){ 226, 210, 176, (unsigned char)(246 * a) });
+    else DrawRectangleRounded(r, 0.46f, 12, (Color){ hov ? 40 : 27, hov ? 47 : 32, hov ? 62 : 45, (unsigned char)(234 * a) });
+    if (!sel) DrawRectangleRoundedLinesEx(r, 0.46f, 12, 1.2f, (Color){ 226, 208, 172, (unsigned char)((hov ? 120 : 46) * a) });
+    Color tc = sel ? (Color){ 20, 24, 34, (unsigned char)(255 * a) }
+                   : (hov ? (Color){ 236, 222, 194, (unsigned char)(255 * a) } : (Color){ 168, 178, 196, (unsigned char)(232 * a) });
+    float fs = 21.0f * L.s;
+    float tw = MeasureTextEx(f, txt, fs, 1.0f).x;
+    DrawTextEx(f, txt, (Vector2){ r.x + (r.width - tw) * 0.5f, r.y + (r.height - fs) * 0.5f - 1.0f * L.s }, fs, 1.0f, tc);
+}
+
+static void uiRowLabel(UILayout L, int row, const char *title, const char *sub, float a) {
+    Font f = GetFontDefault();
+    float y = uiRowY(L, row);
+    DrawTextEx(f, title, (Vector2){ L.cx, y - 2.0f * L.s }, 26.0f * L.s, 1.0f, (Color){ 232, 221, 198, (unsigned char)(250 * a) });
+    DrawTextEx(f, sub, (Vector2){ L.cx, y + 34.0f * L.s }, 16.5f * L.s, 0.6f, (Color){ 132, 144, 166, (unsigned char)(215 * a) });
+}
+
+static void uiSlider(UILayout L, int row, float t, const char *valTxt, float a) {
+    Font f = GetFontDefault();
+    float x0 = uiSliderX0(L), w = uiSliderW(L);
+    float y = uiRowY(L, row) + 22.0f * L.s;
+    Color beige = { 236, 222, 194, (unsigned char)(255 * a) };
+    DrawRectangleRounded((Rectangle){ x0, y - 3.0f * L.s, w, 6.0f * L.s }, 1.0f, 8, (Color){ 56, 64, 82, (unsigned char)(235 * a) });
+    float fw = w * clampf(t, 0.0f, 1.0f);
+    if (fw > 1.0f) DrawRectangleRounded((Rectangle){ x0, y - 3.0f * L.s, fw, 6.0f * L.s }, 1.0f, 8, (Color){ 214, 178, 108, (unsigned char)(245 * a) });
+    DrawCircleV((Vector2){ x0 + fw, y }, 11.0f * L.s, beige);
+    DrawRing((Vector2){ x0 + fw, y }, 12.5f * L.s, 14.5f * L.s, 0.0f, 360.0f, 28, (Color){ 214, 178, 108, (unsigned char)(205 * a) });
+    DrawTextEx(f, valTxt, (Vector2){ x0 + w + 26.0f * L.s, y - 12.0f * L.s }, 22.0f * L.s, 1.0f, beige);
+}
+
+static void drawSettingsUI(float W, float H) {
+    if (g_capture && !g_captureUI) return;
+    float s = H / 1080.0f;
+    Font f = GetFontDefault();
+    Vector2 m = GetMousePosition();
+
+    // ---- bottom-left settings tab ----
+    {
+        Rectangle bt = uiBottomTabRect(W, H);
+        int bh = CheckCollisionPointRec(m, bt);
+        int openK = g_settingsOpen ? 1 : 0;
+        DrawRectangleRounded(bt, 0.5f, 12, (Color){ 9, 12, 18, (unsigned char)(116 + 70 * bh + 24 * openK) });
+        DrawRectangleRoundedLinesEx(bt, 0.5f, 12, 1.5f, (Color){ 226, 208, 172, (unsigned char)(82 + 108 * bh + 40 * openK) });
+        Color tcol = { 232, 221, 198, (unsigned char)(208 + 40 * bh) };
+        uiGearIcon((Vector2){ bt.x + 27.0f * s, bt.y + 24.0f * s }, 8.5f * s, tcol);
+        DrawTextEx(f, "SETTINGS", (Vector2){ bt.x + 47.0f * s, bt.y + 14.0f * s }, 19.0f * s, 1.6f, tcol);
+    }
+
+    if (g_settingsAnim <= 0.002f) return;
+    float a = clampf(g_settingsAnim, 0.0f, 1.0f);
+    DrawRectangle(0, 0, (int)W, (int)H, (Color){ 4, 6, 11, (unsigned char)(156 * a) });
+    UILayout L = uiLayout(W, H);
+    Color beige = { 236, 222, 194, (unsigned char)(255 * a) };
+    Color dim = { 148, 158, 178, (unsigned char)(225 * a) };
+    Color gold = { 214, 178, 108, (unsigned char)(255 * a) };
+
+    DrawRectangleRounded((Rectangle){ L.px, L.py + 8.0f * s, L.pw, L.ph }, 0.025f, 16, (Color){ 0, 0, 0, (unsigned char)(80 * a) });
+    DrawRectangleRounded((Rectangle){ L.px, L.py, L.pw, L.ph }, 0.025f, 16, (Color){ 14, 18, 27, (unsigned char)(246 * a) });
+    DrawRectangleRoundedLinesEx((Rectangle){ L.px, L.py, L.pw, L.ph }, 0.025f, 16, 1.2f, (Color){ 226, 208, 172, (unsigned char)(34 * a) });
+    // left rail
+    DrawRectangleRounded((Rectangle){ L.px, L.py, L.railW, L.ph }, 0.025f, 16, (Color){ 9, 12, 19, (unsigned char)(252 * a) });
+    DrawTextEx(f, "SETTINGS", (Vector2){ L.px + 42.0f * s, L.py + 42.0f * s }, 30.0f * s, 3.2f, beige);
+    DrawRectangleRec((Rectangle){ L.px + 44.0f * s, L.py + 88.0f * s, 68.0f * s, 3.0f * s }, gold);
+
+    const char *tabs[2] = { "Graphics", "World" };
+    for (int i = 0; i < 2; i++) {
+        Rectangle tr = uiTabRect(L, i);
+        int active = (g_settingsTab == i);
+        int hov = CheckCollisionPointRec(m, tr);
+        if (active) {
+            DrawRectangleRounded(tr, 0.28f, 10, (Color){ 33, 39, 55, (unsigned char)(225 * a) });
+            DrawRectangleRec((Rectangle){ tr.x, tr.y + 10.0f * s, 4.0f * s, tr.height - 20.0f * s }, gold);
+        } else if (hov) {
+            DrawRectangleRounded(tr, 0.28f, 10, (Color){ 22, 27, 40, (unsigned char)(170 * a) });
+        }
+        Color ic = active ? gold : dim;
+        if (i == 0) uiGearIcon((Vector2){ tr.x + 32.0f * s, tr.y + tr.height * 0.5f }, 8.5f * s, ic);
+        else {
+            Vector2 c = { tr.x + 32.0f * s, tr.y + tr.height * 0.5f };
+            DrawRing(c, 7.5f * s, 9.5f * s, 0.0f, 360.0f, 28, ic);
+            DrawLineEx(c, (Vector2){ c.x, c.y - 5.2f * s }, 2.2f * s, ic);
+            DrawLineEx(c, (Vector2){ c.x + 3.6f * s, c.y + 1.8f * s }, 2.2f * s, ic);
+        }
+        DrawTextEx(f, tabs[i], (Vector2){ tr.x + 56.0f * s, tr.y + 17.0f * s }, 22.0f * s, 1.0f, (active || hov) ? beige : dim);
+    }
+
+    const char *title = g_settingsTab == 0 ? "Graphics" : "World";
+    DrawTextEx(f, title, (Vector2){ L.cx, L.cy - 22.0f * s }, 34.0f * s, 2.0f, beige);
+    DrawRectangleRec((Rectangle){ L.cx, L.cy + 34.0f * s, L.cw, 1.5f * s }, (Color){ 212, 192, 152, (unsigned char)(42 * a) });
+
+    if (g_settingsTab == 0) {
+        uiRowLabel(L, 0, "Graphics Quality", "Effects detail and draw distance", a);
+        const char *qnames[3] = { "Low", "Medium", "High" };
+        for (int i = 0; i < 3; i++) uiPill(L, uiPillRect(L, 0, i, 3), qnames[i], g_quality == i, a);
+        uiRowLabel(L, 1, "Motion Blur", "Whole-screen camera blur", a);
+        char mb[32]; snprintf(mb, sizeof(mb), "%d%%", (int)lroundf(g_motion * 100.0f));
+        uiSlider(L, 1, g_motion / 1.5f, mb, a);
+    } else {
+        uiRowLabel(L, 0, "Time of Day", "24-hour day and night cycle", a);
+        int hh = (int)floorf(g_hour), mm = (int)floorf((g_hour - hh) * 60.0f + 0.5f);
+        if (mm >= 60) { mm = 0; hh = (hh + 1) % 24; }
+        char tb[16]; snprintf(tb, sizeof(tb), "%02d:%02d", hh, mm);
+        uiSlider(L, 0, g_hour / 24.0f, tb, a);
+        // hour ticks
+        for (int i = 0; i <= 4; i++) {
+            float tx = uiSliderX0(L) + uiSliderW(L) * (i * 0.25f);
+            float ty = uiRowY(L, 0) + 40.0f * s;
+            DrawRectangleRec((Rectangle){ tx - 1.0f * s, ty, 2.0f * s, 6.0f * s }, (Color){ 130, 142, 164, (unsigned char)(140 * a) });
+            char lb[8]; snprintf(lb, sizeof(lb), "%02d", i * 6);
+            float lw = MeasureTextEx(f, lb, 14.0f * s, 0.5f).x;
+            DrawTextEx(f, lb, (Vector2){ tx - lw * 0.5f, ty + 10.0f * s }, 14.0f * s, 0.5f, (Color){ 132, 144, 166, (unsigned char)(200 * a) });
+        }
+        uiRowLabel(L, 1, "Weather", "Rain, wet road and water on the lens", a);
+        uiPill(L, uiPillRect(L, 1, 0, 2), "Clear", g_rainTarget < 0.5f, a);
+        uiPill(L, uiPillRect(L, 1, 1, 2), "Rain", g_rainTarget >= 0.5f, a);
+    }
+
+    // close X
+    Vector2 xc = { L.px + L.pw - 56.0f * s, L.py + 54.0f * s };
+    int xh = CheckCollisionPointRec(m, uiCloseRect(L));
+    if (xh) DrawCircleV(xc, 20.0f * s, (Color){ 38, 44, 58, (unsigned char)(200 * a) });
+    Color xcol = xh ? beige : dim;
+    DrawLineEx((Vector2){ xc.x - 9.0f * s, xc.y - 9.0f * s }, (Vector2){ xc.x + 9.0f * s, xc.y + 9.0f * s }, 2.4f * s, xcol);
+    DrawLineEx((Vector2){ xc.x + 9.0f * s, xc.y - 9.0f * s }, (Vector2){ xc.x - 9.0f * s, xc.y + 9.0f * s }, 2.4f * s, xcol);
 }
 
 static void drawFrame(Shader shPost, PostU *pu, Shader shOverlay, OverlayU *ou, Texture2D atlas, RenderTexture2D rt,
@@ -541,6 +789,9 @@ static void drawFrame(Shader shPost, PostU *pu, Shader shOverlay, OverlayU *ou, 
     sf(shPost, pu->zoom, 0.85f);
     sf(shPost, pu->glare, g_glare);
     sf(shPost, pu->rain, g_rain);
+    sf(shPost, pu->hour, g_hour);
+    sf(shPost, pu->quality, (float)g_quality);
+    sf(shPost, pu->motion, g_motion);
 
     // ---------- overlay uniforms ----------
     sv2(shOverlay, ou->res, W, H);
@@ -595,6 +846,9 @@ static void drawFrame(Shader shPost, PostU *pu, Shader shOverlay, OverlayU *ou, 
         DrawLineEx((Vector2){ c.x + u * 0.02f, c.y + u * 0.62f }, (Vector2){ c.x + u * 0.95f, c.y + u * 0.62f }, th, ink);
         if (fmodf(g_time, 1.1f) < 0.55f) DrawRectangleRec((Rectangle){ c.x + u * 0.18f, c.y + u * 0.30f, u * 0.62f, th * 0.9f }, (Color){ 225, 230, 240, 170 });
     }
+
+    // ---------- bottom-left settings tab + panel ----------
+    drawSettingsUI(W, H);
 }
 
 // --------------------------------------------------------------------- main
@@ -641,6 +895,8 @@ int main(int argc, char **argv) {
     su.flash = GetShaderLocation(shScene, "uFlash"); su.exposure = GetShaderLocation(shScene, "uExposure");
     su.crash = GetShaderLocation(shScene, "uCrash"); su.doodle = GetShaderLocation(shScene, "uDoodle");
     su.wobble = GetShaderLocation(shScene, "uWobble"); su.cars = GetShaderLocation(shScene, "uCars");
+    su.hour = GetShaderLocation(shScene, "uHour"); su.quality = GetShaderLocation(shScene, "uQuality");
+    su.motion = GetShaderLocation(shScene, "uMotion"); su.wind = GetShaderLocation(shScene, "uWind");
 
     PostU pu;
     pu.res = GetShaderLocation(shPost, "uRes"); pu.shake = GetShaderLocation(shPost, "uShake");
@@ -651,6 +907,8 @@ int main(int argc, char **argv) {
     pu.doodle = GetShaderLocation(shPost, "uDoodle"); pu.focus = GetShaderLocation(shPost, "uFocus");
     pu.zoom = GetShaderLocation(shPost, "uZoom"); pu.glare = GetShaderLocation(shPost, "uGlare");
     pu.rain = GetShaderLocation(shPost, "uRain");
+    pu.hour = GetShaderLocation(shPost, "uHour"); pu.quality = GetShaderLocation(shPost, "uQuality");
+    pu.motion = GetShaderLocation(shPost, "uMotion");
 
     OverlayU ou;
     ou.res = GetShaderLocation(shOverlay, "uRes"); ou.shake = GetShaderLocation(shOverlay, "uShake");
@@ -723,47 +981,38 @@ int main(int argc, char **argv) {
             g_cars[i].speed = 24.0f; g_cars[i].seed = cars[i][3];
         }
         sortCarsFarToNear();
-        g_exposure = 1.0f; g_glare = 0.08f; g_rain = 0.0f;
+        g_exposure = 1.0f; g_glare = 0.08f; g_rain = 0.0f; g_rainTarget = 0.0f;
         g_doodleTarget = 0.0f; g_doodle = 0.0f; g_time = 0.0f;
+        g_hour = 13.0f; g_quality = 2; g_motion = 1.0f; g_wind = 0.65f;
 
-        float t = 0.0f; float shot1 = 1.0f, shot2 = 2.2f; int done1 = 0;
-        while (!WindowShouldClose()) {
-            float dt = GetFrameTime(); t += dt; g_time += dt;
-            if (getenv("DUSK_DEBUG")) fprintf(stderr, "dusk: frame t=%.2f dt=%.2f\n", t, dt);
-            if (!done1) {
-                if (t >= shot1) {
-                    char path[512]; snprintf(path, sizeof(path), "%s/dusk-realistic.png", capDir);
-                    g_doodle = 0.0f;
-                    BeginDrawing(); ClearBackground(BLACK);
-                    renderScene(shScene, &su, rt, (float)W, (float)H);
-                    drawFrame(shPost, &pu, shOverlay, &ou, atlas, rt, (float)W, (float)H, 0.016f);
-                    saveShot(path);
-                    EndDrawing();
-                    done1 = 1;
-                    g_doodleTarget = 1.0f;
-                } else {
-                    BeginDrawing(); ClearBackground(BLACK);
-                    renderScene(shScene, &su, rt, (float)W, (float)H);
-                    drawFrame(shPost, &pu, shOverlay, &ou, atlas, rt, (float)W, (float)H, 0.016f);
-                    EndDrawing();
-                }
-            } else {
-                if (t >= shot2) {
-                    char path[512]; snprintf(path, sizeof(path), "%s/dusk-doodle.png", capDir);
-                    g_doodle = 1.0f;
-                    BeginDrawing(); ClearBackground(BLACK);
-                    renderScene(shScene, &su, rt, (float)W, (float)H);
-                    drawFrame(shPost, &pu, shOverlay, &ou, atlas, rt, (float)W, (float)H, 0.016f);
-                    saveShot(path);
-                    EndDrawing();
-                    break;
-                }
-                g_doodle += (g_doodleTarget - g_doodle) * (1.0f - expf(-7.5f * dt));
-                BeginDrawing(); ClearBackground(BLACK);
-                renderScene(shScene, &su, rt, (float)W, (float)H);
-                drawFrame(shPost, &pu, shOverlay, &ou, atlas, rt, (float)W, (float)H, dt);
-                EndDrawing();
+        int extra = getenv("DUSK_CAP_EXTRA") ? 1 : 0;
+        const char *names[6] = { "dusk-realistic.png", "dusk-doodle.png", "dusk-night.png", "dusk-rain.png", "dusk-settings.png", "dusk-settings-world.png" };
+        int nshots = extra ? 6 : 2;
+        for (int shot = 0; shot < nshots && !WindowShouldClose(); shot++) {
+            float dt = 0.016f;
+            g_time = 1.0f + shot * 1.0f;
+            if (shot == 0) {
+                g_doodle = 0.0f; g_doodleTarget = 0.0f; g_hour = 13.0f; g_rain = 0.0f; g_rainTarget = 0.0f;
+                g_settingsOpen = 0; g_settingsAnim = 0.0f; g_captureUI = 0;
+            } else if (shot == 1) {
+                g_doodle = 1.0f; g_doodleTarget = 1.0f;
+            } else if (shot == 2) {
+                g_doodle = 0.0f; g_doodleTarget = 0.0f; g_hour = 22.0f; g_rain = 0.0f; g_rainTarget = 0.0f;
+            } else if (shot == 3) {
+                g_doodle = 0.0f; g_doodleTarget = 0.0f; g_hour = 14.0f; g_rain = 1.0f; g_rainTarget = 1.0f;
+            } else if (shot == 4) {
+                g_doodle = 0.0f; g_doodleTarget = 0.0f; g_hour = 13.0f; g_rain = 0.0f; g_rainTarget = 0.0f;
+                g_settingsOpen = 1; g_settingsAnim = 1.0f; g_captureUI = 1; g_settingsTab = 0;
+            } else if (shot == 5) {
+                g_doodle = 0.0f; g_doodleTarget = 0.0f; g_hour = 18.6f; g_rain = 0.0f; g_rainTarget = 0.0f;
+                g_settingsOpen = 1; g_settingsAnim = 1.0f; g_captureUI = 1; g_settingsTab = 1;
             }
+            BeginDrawing(); ClearBackground(BLACK);
+            renderScene(shScene, &su, rt, (float)W, (float)H);
+            drawFrame(shPost, &pu, shOverlay, &ou, atlas, rt, (float)W, (float)H, dt);
+            char path[512]; snprintf(path, sizeof(path), "%s/%s", capDir, names[shot]);
+            saveShot(path);
+            EndDrawing();
         }
         CloseWindow();
         return 0;
@@ -793,13 +1042,22 @@ int main(int argc, char **argv) {
             }
         } else {
             if (g_fadeIn < 1.0f) { g_fadeIn = clampf(g_fadeIn + dt / 0.7f, 0.0f, 1.0f); }
-            updateGameplay(dt);
-            // terminal button click
-            float sc = H / 1080.0f; float R = 23.0f * sc + 1.0f;
-            Vector2 c = { W - 52.0f * sc, 52.0f * sc };
-            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointCircle(GetMousePosition(), c, R * 1.35f)) {
-                g_doodleTarget = (g_doodleTarget > 0.5f) ? 0.0f : 1.0f;
-                g_btnPress = 1.0f;
+            updateSettings((float)W, (float)H, dt);
+            if (!g_settingsOpen) {
+                updateGameplay(dt);
+                // terminal button click
+                float sc = H / 1080.0f; float R = 23.0f * sc + 1.0f;
+                Vector2 c = { W - 52.0f * sc, 52.0f * sc };
+                if (g_settingsAnim < 0.2f && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointCircle(GetMousePosition(), c, R * 1.35f)) {
+                    g_doodleTarget = (g_doodleTarget > 0.5f) ? 0.0f : 1.0f;
+                    g_btnPress = 1.0f;
+                }
+            } else if (audioOn) {
+                // settings panel is open: board is paused, fade the looped beds down
+                float att = 1.0f - 0.55f * g_settingsAnim;
+                SetSoundVolume(sEngine, 0.22f * att);
+                SetSoundVolume(sWind, 0.12f * att);
+                if (g_rain > 0.03f) SetSoundVolume(sRain, 0.10f * g_rain * att);
             }
         }
 
